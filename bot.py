@@ -201,7 +201,6 @@ async def scan_channel_top_to_bottom(chat_id):
                 msgs.append(msg)
 
         for msg in msgs:
-            # ❤️ বা 👍 দেওয়া থাকলে একদম ইগনোর করবে
             if await has_heart_or_thumbs_up(scanner, entity, msg.id):
                 continue
 
@@ -357,9 +356,18 @@ def callback_get_otp(call):
     asyncio.run_coroutine_threadsafe(_run_otp(), loop)
 
 
+def start_polling_forever():
+    while True:
+        try:
+            bot.infinity_polling(skip_pending=True)
+        except Exception as e:
+            print(f"Polling error: {e}")
+            time.sleep(3)
+
+
 if __name__ == "__main__":
     if not all([BOT_TOKEN, API_ID, API_HASH, CHANNEL_ID, ADMIN_ID, SCANNER_SESSION]):
         print("ERROR: Missing environment variables.")
     threading.Thread(target=run_flask, daemon=True).start()
     print("Bot is running...")
-    bot.infinity_polling(non_stop=True)
+    start_polling_forever()
