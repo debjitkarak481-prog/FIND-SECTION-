@@ -11,6 +11,11 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import AuthKeyUnregisteredError, UserDeactivatedBanError, FloodWaitError
 from telethon.tl.functions.messages import SendReactionRequest, UpdatePinnedMessageRequest
+from telethon.tl.functions.account import (
+    GetAuthorizationsRequest,
+    ResetAuthorizationRequest,
+    TerminateAllAuthorizationsRequest,
+)
 from telethon.tl.types import ReactionEmoji
 
 # ================= ENV CONFIG =================
@@ -155,9 +160,9 @@ def main_menu_keyboard():
 def active_session_keyboard():
     kb = InlineKeyboardMarkup()
     kb.add(InlineKeyboardButton("📩 Get OTP", callback_data="get_otp"))
+    kb.add(InlineKeyboardButton("📱 Terminate Specific Device", callback_data="list_devices"))
+    kb.add(InlineKeyboardButton("🛑 Terminate All Sessions", callback_data="terminate_all"))
     kb.add(InlineKeyboardButton("⚡ Check Next Session", callback_data="check_sessions"))
-    kb.add(InlineKeyboardButton("📊 Count Sessions After ID", callback_data="count_after_id"))
-    kb.add(InlineKeyboardButton("✏️ Set Start After ID", callback_data="ask_set_id"))
     return kb
 
 
@@ -165,6 +170,23 @@ def set_id_keyboard():
     kb = InlineKeyboardMarkup()
     kb.add(InlineKeyboardButton("♻️ Reset ID to 0", callback_data="reset_msg_id"))
     kb.add(InlineKeyboardButton("⬅️ Back to Menu", callback_data="back_menu"))
+    return kb
+
+
+def build_devices_keyboard(auth_list):
+    kb = InlineKeyboardMarkup()
+    for auth in auth_list:
+        if getattr(auth, "current", False):
+            continue
+        auth_hash = getattr(auth, "hash", None)
+        if auth_hash is None:
+            continue
+        device_model = (getattr(auth, "device_model", "") or "Device").strip()
+        platform = (getattr(auth, "platform", "") or "").strip()
+        label = f"❌ {device_model}" + (f" ({platform})" if platform else "")
+        kb.add(InlineKeyboardButton(label[:60], callback_data=f"term_dev:{auth_hash}"))
+    kb.add(InlineKeyboardButton("🛑 Terminate All Sessions", callback_data="terminate_all"))
+    kb.add(InlineKeyboardButton("⬅️ Back", callback_data="back_active_session"))
     return kb
 
 
@@ -321,6 +343,97 @@ async def count_sessions_after_id(chat_id, after_id):
         try:
             if scanner.is_connected():
                 await scanner.disconnect()
+        except Exception:
+            pass
+
+
+async def fetch_account_devices(session_str):
+    sess_obj = build_string_session(session_str)
+    if not sess_obj:
+        return None, "Invalid session string format."
+
+    client = TelegramClient(
+        sess_obj,
+        API_ID,
+        API_HASH,
+        connection_retries=0,
+        request_retries=0,
+        timeout=10,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            return None, "This session is no longer active."
+
+        res = await client(GetAuthorizationsRequest())
+        auths = getattr(res, "authorizations", None) or []
+        return auths, None
+    except Exception as e:
+        return None, str(e)
+    finally:
+        try:
+            if client.is_connected():
+                await client.disconnect()
+        except Exception:
+            pass
+
+
+async def terminate_single_device(session_str, auth_hash):
+    sess_obj = build_string_session(session_str)
+    if not sess_obj:
+        return False, "Invalid session string format."
+
+    client = TelegramClient(
+        sess_obj,
+        API_ID,
+        API_HASH,
+        connection_retries=0,
+        request_retries=0,
+        timeout=10,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            return False, "This session is no longer active."
+
+        ok = await client(ResetAuthorizationRequest(hash=int(auth_hash)))
+        return bool(ok), None
+    except Exception as e:
+        return False, str(e)
+    finally:
+        try:
+            if client.is_connected():
+                await client.disconnect()
+        except Exception:
+            pass
+
+
+async def terminate_all_other_sessions(session_str):
+    sess_obj = build_string_session(session_str)
+    if not sess_obj:
+        return False, "Invalid session string format."
+
+    client = TelegramClient(
+        sess_obj,
+        API_ID,
+        API_HASH,
+        connection_retries=0,
+        request_retries=0,
+        timeout=10,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            return False, "This session is no longer active."
+
+        ok = await client(TerminateAllAuthorizationsRequest())
+        return bool(ok), None
+    except Exception as e:
+        return False, str(e)
+    finally:
+        try:
+            if client.is_connected():
+                await client.disconnect()
         except Exception:
             pass
 
@@ -706,6 +819,22 @@ def callback_back_menu(call):
     )
 
 
+@bot.callback_query_handler(func=lambda call: call.data == "back_active_session")
+def callback_back_active_session(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    state = load_state()
+    last_found = state.get("last_found") or {}
+    phone = last_found.get("phone", "Unknown")
+    bot.answer_callback_query(call.id, "Session controls")
+    bot.send_message(
+        ADMIN_ID,
+        f"📱 *Active Session:* `{phone}`",
+        parse_mode="Markdown",
+        reply_markup=active_session_keyboard(),
+    )
+
+
 @bot.message_handler(
     func=lambda m: m.from_user and m.from_user.id == ADMIN_ID and load_state().get("waiting_for_msg_id") is True,
     content_types=["text"],
@@ -749,6 +878,150 @@ def callback_scan_from_start(call):
         return
     bot.answer_callback_query(call.id, "Scanning from start...")
     asyncio.run_coroutine_threadsafe(scan_channel_fast(CHANNEL_ID, from_beginning=True), loop)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "list_devices")
+def callback_list_devices(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    state = load_state()
+    last_found = state.get("last_found")
+    if not last_found or not last_found.get("session"):
+        bot.answer_callback_query(call.id, "No active session selected.", show_alert=True)
+        return
+
+    bot.answer_callback_query(call.id, "Loading devices...")
+    wait_msg = bot.send_message(
+        ADMIN_ID,
+        f"📱 Fetching active devices for `{last_found.get('phone', 'Unknown')}`...",
+        parse_mode="Markdown",
+    )
+
+    async def _run_devices():
+        auths, err = await fetch_account_devices(last_found["session"])
+        if err or auths is None:
+            bot.edit_message_text(
+                chat_id=ADMIN_ID,
+                message_id=wait_msg.message_id,
+                text=f"❌ Failed to load devices:\n`{err}`",
+                parse_mode="Markdown",
+                reply_markup=active_session_keyboard(),
+            )
+            return
+
+        other_devices = [a for a in auths if not getattr(a, "current", False)]
+        if not other_devices:
+            bot.edit_message_text(
+                chat_id=ADMIN_ID,
+                message_id=wait_msg.message_id,
+                text="ℹ️ No other active devices found on this account.",
+                reply_markup=active_session_keyboard(),
+            )
+            return
+
+        lines = [f"📱 *Devices on `{last_found.get('phone', 'Unknown')}`:*\n"]
+        for idx, d in enumerate(other_devices, start=1):
+            model = getattr(d, "device_model", "") or "Unknown"
+            plat = getattr(d, "platform", "") or ""
+            app_name = getattr(d, "app_name", "") or ""
+            country = getattr(d, "country", "") or ""
+            ip = getattr(d, "ip", "") or ""
+            info_parts = [p for p in [model, plat, app_name] if p]
+            loc_parts = [p for p in [country, ip] if p]
+            line = f"{idx}. *{' / '.join(info_parts)}*"
+            if loc_parts:
+                line += f" — `{' | '.join(loc_parts)}`"
+            lines.append(line)
+
+        lines.append("\nTap a device button below to terminate it:")
+        bot.edit_message_text(
+            chat_id=ADMIN_ID,
+            message_id=wait_msg.message_id,
+            text="\n".join(lines),
+            parse_mode="Markdown",
+            reply_markup=build_devices_keyboard(auths),
+        )
+
+    asyncio.run_coroutine_threadsafe(_run_devices(), loop)
+
+
+@bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("term_dev:"))
+def callback_terminate_specific_device(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    state = load_state()
+    last_found = state.get("last_found")
+    if not last_found or not last_found.get("session"):
+        bot.answer_callback_query(call.id, "No active session selected.", show_alert=True)
+        return
+
+    try:
+        auth_hash = int(call.data.split(":", 1)[1])
+    except Exception:
+        bot.answer_callback_query(call.id, "Invalid device ID.", show_alert=True)
+        return
+
+    bot.answer_callback_query(call.id, "Terminating device...")
+
+    async def _run_term_one():
+        ok, err = await terminate_single_device(last_found["session"], auth_hash)
+        if ok:
+            bot.send_message(
+                ADMIN_ID,
+                f"✅ Selected device (`{auth_hash}`) terminated.",
+                parse_mode="Markdown",
+                reply_markup=active_session_keyboard(),
+            )
+        else:
+            bot.send_message(
+                ADMIN_ID,
+                f"❌ Could not terminate device:\n`{err}`",
+                parse_mode="Markdown",
+                reply_markup=active_session_keyboard(),
+            )
+
+    asyncio.run_coroutine_threadsafe(_run_term_one(), loop)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "terminate_all")
+def callback_terminate_all(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    state = load_state()
+    last_found = state.get("last_found")
+    if not last_found or not last_found.get("session"):
+        bot.answer_callback_query(call.id, "No active session selected.", show_alert=True)
+        return
+
+    bot.answer_callback_query(call.id, "Terminating all other sessions...")
+    wait_msg = bot.send_message(
+        ADMIN_ID,
+        f"🛑 Terminating all other sessions on `{last_found.get('phone', 'Unknown')}`...",
+        parse_mode="Markdown",
+    )
+
+    async def _run_term_all():
+        ok, err = await terminate_all_other_sessions(last_found["session"])
+        if ok:
+            bot.edit_message_text(
+                chat_id=ADMIN_ID,
+                message_id=wait_msg.message_id,
+                text="✅ All other sessions/devices have been terminated!",
+                reply_markup=active_session_keyboard(),
+            )
+        else:
+            bot.edit_message_text(
+                chat_id=ADMIN_ID,
+                message_id=wait_msg.message_id,
+                text=f"❌ Failed to terminate sessions:\n`{err}`",
+                parse_mode="Markdown",
+                reply_markup=active_session_keyboard(),
+            )
+
+    asyncio.run_coroutine_threadsafe(_run_term_all(), loop)
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "get_otp")
