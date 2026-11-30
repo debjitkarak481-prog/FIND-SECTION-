@@ -11,11 +11,8 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import AuthKeyUnregisteredError, UserDeactivatedBanError, FloodWaitError
 from telethon.tl.functions.messages import SendReactionRequest, UpdatePinnedMessageRequest
-from telethon.tl.functions.account import (
-    GetAuthorizationsRequest,
-    ResetAuthorizationRequest,
-    TerminateAllAuthorizationsRequest,
-)
+from telethon.tl.functions.account import GetAuthorizationsRequest, ResetAuthorizationRequest
+from telethon.tl.functions.auth import ResetAuthorizationsRequest
 from telethon.tl.types import ReactionEmoji
 
 # ================= ENV CONFIG =================
@@ -419,15 +416,43 @@ async def terminate_all_other_sessions(session_str):
         API_HASH,
         connection_retries=0,
         request_retries=0,
-        timeout=10,
+        timeout=12,
     )
     try:
         await client.connect()
         if not await client.is_user_authorized():
             return False, "This session is no longer active."
 
-        ok = await client(TerminateAllAuthorizationsRequest())
-        return bool(ok), None
+        res = await client(GetAuthorizationsRequest())
+        auths = getattr(res, "authorizations", None) or []
+        other_hashes = [
+            getattr(a, "hash")
+            for a in auths
+            if not getattr(a, "current", False) and getattr(a, "hash", None) is not None
+        ]
+
+        if not other_hashes:
+            return True, "No other sessions to terminate."
+
+        terminated_count = 0
+        last_err = None
+        for h in other_hashes:
+            try:
+                ok = await client(ResetAuthorizationRequest(hash=int(h)))
+                if ok:
+                    terminated_count += 1
+                await asyncio.sleep(0.2)
+            except Exception as e:
+                last_err = str(e)
+
+        if terminated_count > 0:
+            return True, f"Terminated {terminated_count}/{len(other_hashes)} other session(s)."
+
+        try:
+            await client(ResetAuthorizationsRequest())
+            return True, "Reset other authorizations."
+        except Exception as e:
+            return False, last_err or str(e)
     except Exception as e:
         return False, str(e)
     finally:
@@ -1004,19 +1029,19 @@ def callback_terminate_all(call):
     )
 
     async def _run_term_all():
-        ok, err = await terminate_all_other_sessions(last_found["session"])
+        ok, info = await terminate_all_other_sessions(last_found["session"])
         if ok:
             bot.edit_message_text(
                 chat_id=ADMIN_ID,
                 message_id=wait_msg.message_id,
-                text="✅ All other sessions/devices have been terminated!",
+                text=f"✅ {info or 'All other sessions/devices have been terminated!'}",
                 reply_markup=active_session_keyboard(),
             )
         else:
             bot.edit_message_text(
                 chat_id=ADMIN_ID,
                 message_id=wait_msg.message_id,
-                text=f"❌ Failed to terminate sessions:\n`{err}`",
+                text=f"❌ Failed to terminate sessions:\n`{info}`",
                 parse_mode="Markdown",
                 reply_markup=active_session_keyboard(),
             )
